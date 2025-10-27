@@ -3,29 +3,40 @@ import uuid
 from typing import Optional, Dict, Any, List, Tuple
 
 import httpx
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Header
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from pydantic import BaseModel
 from bs4 import BeautifulSoup
 
 # ---------------------------
-# FastAPI app + CORS (preflight)
+# Config
 # ---------------------------
-app = FastAPI()
+VERCEL_ORIGIN = os.environ.get("FRONTEND_ORIGIN", "https://laiyer.vercel.app")
+ALLOWED_ORIGINS = [VERCEL_ORIGIN] if VERCEL_ORIGIN else ["*"]
 
-# During bring-up allow all; tighten later to your exact Vercel domain.
-ALLOWED_ORIGINS = ["*"]  # later: ["https://laiyer.vercel.app"]
+ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN")  # required for admin routes
+ENABLE_INGEST = os.environ.get("ENABLE_INGEST", "false").lower() == "true"  # off by default in prod
+CHROMA_PATH = os.environ.get("CHROMA_PATH", "./chroma_db")
+
+DISCLAIMER = (
+    "Disclaimer: I’m an AI providing general legal information, not legal advice. "
+    "For advice about your specific situation, consult a licensed attorney."
+)
+
+# ---------------------------
+# FastAPI app + CORS + preflight
+# ---------------------------
+app = FastAPI(title="Laiyer API")
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
     allow_credentials=False,
-    allow_methods=["*"],  # includes OPTIONS
+    allow_methods=["*"],
     allow_headers=["*"],
 )
 
-# Catch-all OPTIONS to ensure browsers' preflight never 405s
 @app.options("/{rest_of_path:path}")
 def preflight_catchall(rest_of_path: str = ""):
     return Response(status_code=204)
@@ -34,7 +45,6 @@ def preflight_catchall(rest_of_path: str = ""):
 # OpenAI (embeddings + answer)
 # ---------------------------
 from openai import OpenAI
-
 OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY")
 if not OPENAI_API_KEY:
     raise RuntimeError("Missing OPENAI_API_KEY")
@@ -43,19 +53,15 @@ openai_client = OpenAI(api_key=OPENAI_API_KEY)
 EMBED_MODEL = os.environ.get("OPENAI_EMBED_MODEL", "text-embedding-3-small")
 CHAT_MODEL = os.environ.get("OPENAI_MODEL", "gpt-4o-mini")
 
-
 def embed_text(text: str) -> List[float]:
     text = text.replace("\n", " ")
     resp = openai_client.embeddings.create(model=EMBED_MODEL, input=text)
     return resp.data[0].embedding
 
 # ---------------------------
-# ChromaDB (0.5.x) persistent client
+# ChromaDB (0.5.x)
 # ---------------------------
 import chromadb
-
-CHROMA_PATH = os.environ.get("CHROMA_PATH", "./chroma_db")
-# On Render this persists only if you attach a disk. Otherwise it resets on redeploy.
 client = chromadb.PersistentClient(path=CHROMA_PATH)
 collection = client.get_or_create_collection(name="laws", metadata={"hnsw:space": "cosine"})
 
@@ -111,6 +117,38 @@ def chunk_text(text: str, max_chars: int = 6000) -> List[str]:
         start = end
     return chunks or [""]
 
+def require_admin(x_admin_token: Optional[str]) -> None:
+    if not ADMIN_TOKEN:
+        raise HTTPException(status_code=500, detail="ADMIN_TOKEN not set on server")
+    if x_admin_token != ADMIN_TOKEN:
+        raise HTTPException(status_code=401, detail="Unauthorized: invalid admin token")
+
+def require_ingest_enabled() -> None:
+    if not ENABLE_INGEST:
+        # hide existence of route when disabled
+        raise HTTPException(status_code=404, detail="Not found")
+
+def make_citation(md: Dict[str, Any]) -> str:
+    """Return a short citation like `18 U.S.C. § 1621 (link)` when metadata is present."""
+    title = (md or {}).get("title") or ""
+    url = (md or {}).get("url")
+    if not title:
+        return ""
+    # Try to compress title like "18 U.S. Code § 1621 - Perjury generally | ..."
+    short = title.split("|")[0].strip()
+    if url:
+        return f"{short} — {url}"
+    return short
+
+def log_query(question: str, answer_len: int, hits: int) -> None:
+    try:
+        os.makedirs("./logs", exist_ok=True)
+        with open("./logs/queries.log", "a", encoding="utf-8") as f:
+            f.write(f"{uuid.uuid4()}|{question.strip()}|ans={answer_len}|hits={hits}\n")
+    except Exception:
+        # do not crash the request if logging fails
+        pass
+
 # ---------------------------
 # Routes
 # ---------------------------
@@ -119,7 +157,9 @@ def root():
     return {"status": "ok"}
 
 @app.get("/debug/list")
-def debug_list():
+def debug_list(x_admin_token: Optional[str] = Header(None)):
+    require_ingest_enabled()
+    require_admin(x_admin_token)
     docs = collection.get(include=["metadatas"], limit=10000)
     counts: Dict[str, int] = {}
     titles: Dict[str, str] = {}
@@ -144,7 +184,9 @@ def debug_list():
     return {"sources": out}
 
 @app.post("/ingest/text")
-def ingest_text(p: IngestTextPayload):
+def ingest_text(p: IngestTextPayload, x_admin_token: Optional[str] = Header(None)):
+    require_ingest_enabled()
+    require_admin(x_admin_token)
     doc_id = p.id or str(uuid.uuid4())
     emb = embed_text(p.text)
     metadata = {
@@ -153,16 +195,13 @@ def ingest_text(p: IngestTextPayload):
         "url": p.url,
         **(p.metadata or {}),
     }
-    collection.add(
-        ids=[doc_id],
-        documents=[p.text],
-        metadatas=[metadata],
-        embeddings=[emb],
-    )
+    collection.add(ids=[doc_id], documents=[p.text], metadatas=[metadata], embeddings=[emb])
     return {"status": "ok", "id": doc_id}
 
 @app.post("/ingest/url")
-def ingest_url(p: IngestUrlPayload):
+def ingest_url(p: IngestUrlPayload, x_admin_token: Optional[str] = Header(None)):
+    require_ingest_enabled()
+    require_admin(x_admin_token)
     title, text = scrape_clean(p.url)
     chunks = chunk_text(text)
     ids = [str(uuid.uuid4()) for _ in chunks]
@@ -173,16 +212,13 @@ def ingest_url(p: IngestUrlPayload):
         "url": p.url,
         "chunk_index": i,
     } for i in range(len(chunks))]
-    collection.add(
-        ids=ids,
-        documents=chunks,
-        metadatas=metadata,
-        embeddings=embs,
-    )
+    collection.add(ids=ids, documents=chunks, metadatas=metadata, embeddings=embs)
     return {"status": "ok", "source_id": p.source_id or p.url, "title": p.title or title, "added": len(chunks)}
 
 @app.post("/ingest/file")
-def ingest_file(file: UploadFile = File(...), title: Optional[str] = Form(None)):
+def ingest_file(file: UploadFile = File(...), title: Optional[str] = Form(None), x_admin_token: Optional[str] = Header(None)):
+    require_ingest_enabled()
+    require_admin(x_admin_token)
     try:
         content_bytes = file.file.read()
         content = content_bytes.decode("utf-8", errors="ignore")
@@ -204,11 +240,7 @@ def ingest_file(file: UploadFile = File(...), title: Optional[str] = Form(None))
 def search(p: SearchPayload):
     q_emb = embed_text(p.q)
     want = max(1, min(p.top_k, 20))
-    res = collection.query(
-        query_embeddings=[q_emb],
-        n_results=want,
-        include=["documents", "metadatas", "distances"],
-    )
+    res = collection.query(query_embeddings=[q_emb], n_results=want, include=["documents", "metadatas", "distances"])
     matches = []
     if res and res.get("documents"):
         docs = res["documents"][0]
@@ -230,35 +262,53 @@ def query_answer(p: QueryPayload):
     want = max(1, min(p.top_k, 8))
     res = collection.query(query_embeddings=[q_emb], n_results=want, include=["documents", "metadatas"])
     docs = res.get("documents", [[]])[0] if res else []
+    metas = res.get("metadatas", [[]])[0] if res else []
+
     if not docs:
-        return {"answer": "I couldn't find any relevant passages yet.", "sources": []}
+        log_query(p.question, 0, 0)
+        return {"answer": f"I couldn't find any relevant passages yet.\n\n{DISCLAIMER}", "sources": []}
+
+    # Build a compact citation list to nudge the model and to return to the client
+    citations = [make_citation(md) for md in metas]
+    citations = [c for c in citations if c]
+    cite_block = "\n".join(f"- {c}" for c in citations[:5]) if citations else ""
 
     context = "\n\n".join(d[:1500] for d in docs if d)[:4000]
     prompt = (
-        "Use the following legal passages to answer the user's question. "
-        "Be precise and concise. If unsure, say you don't know.\n\n"
+        "You are a legal information assistant. Answer ONLY from the provided passages. "
+        "Summarize clearly, and include the key citation(s) by section/name in your prose. "
+        "If the answer isn't present, say you don't know.\n\n"
         f"PASSAGES:\n{context}\n\n"
-        f"QUESTION: {p.question}\n\nANSWER:"
+        f"USER QUESTION: {p.question}\n\n"
+        "ANSWER:"
     )
     comp = openai_client.chat.completions.create(
         model=CHAT_MODEL,
         messages=[{"role": "user", "content": prompt}],
         temperature=0.2,
     )
-    answer = comp.choices[0].message.content
+    answer_core = comp.choices[0].message.content.strip()
+    final_answer = answer_core
+    if cite_block:
+        final_answer += f"\n\nSources:\n{cite_block}"
+    final_answer += f"\n\n{DISCLAIMER}"
 
+    log_query(p.question, len(final_answer), len(docs))
+
+    # include minimal source echoes
     sources = []
-    metas = res.get("metadatas", [[]])[0] if res else []
-    for md, d in zip(metas, docs):
+    for md in metas:
         sources.append({
             "source_id": (md or {}).get("source_id"),
             "title": (md or {}).get("title"),
             "url": (md or {}).get("url"),
-            "snippets": [],
+            "snippets": []
         })
-    return {"answer": answer, "sources": sources}
+    return {"answer": final_answer, "sources": sources}
 
 @app.post("/delete")
-def delete_source(p: DeletePayload):
+def delete_source(p: DeletePayload, x_admin_token: Optional[str] = Header(None)):
+    require_ingest_enabled()
+    require_admin(x_admin_token)
     collection.delete(where={"source_id": p.source_id})
     return {"status": "ok", "deleted": p.source_id}

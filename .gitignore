@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.venv/
+env/
+venv/
+dist/
+build/
+
+# Local data
+chroma_db/
+*.sqlite3
+
+# OS
+.DS_Store

@@ -1,197 +1,136 @@
 <!doctype html>
 <html lang="en">
 <head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <meta charset="utf-8">
   <title>Laiyer – US Code Search</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
   <style>
-    :root { --bg:#0b0f14; --card:#121821; --muted:#9fb3c8; --text:#e8eef6; --accent:#61dafb; }
-    * { box-sizing:border-box; }
-    body { margin:0; font-family:system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif; background:var(--bg); color:var(--text); }
-    header { padding:24px; border-bottom:1px solid #1f2937; display:flex; align-items:center; gap:12px; }
-    header h1 { margin:0; font-size:20px; font-weight:600; letter-spacing:.2px; }
-    main { max-width:900px; margin:32px auto; padding:0 16px 64px; }
-    .card { background:var(--card); border:1px solid #1f2937; border-radius:16px; box-shadow:0 10px 30px rgba(0,0,0,.25); }
-    .row { display:flex; gap:12px; }
-    .stack { display:flex; flex-direction:column; gap:12px; }
-    .pad { padding:16px; }
-    .input { width:100%; padding:14px 16px; border-radius:12px; border:1px solid #273244; background:#0e141c; color:var(--text); outline:none; font-size:15px; }
-    .btn { padding:12px 16px; border-radius:12px; border:1px solid #273244; background:#0e141c; color:var(--text); cursor:pointer; font-weight:600; }
-    .btn:hover { border-color:#2f3c52; }
-    .grid { display:grid; grid-template-columns:1fr; gap:12px; }
-    .result { padding:12px; border-radius:12px; background:#0c121a; border:1px solid #182233; }
-    .muted { color:var(--muted); font-size:13px; }
-    .pill { display:inline-block; padding:3px 8px; border:1px solid #273244; border-radius:999px; font-size:12px; color:var(--muted); }
-    a { color:var(--accent); text-decoration:none; }
-    a:hover { text-decoration:underline; }
-    footer { opacity:.6; font-size:12px; text-align:center; padding:24px; }
-    @media (min-width:860px){ .grid{ grid-template-columns: 1fr 1fr; } }
+    body{font-family:system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif;margin:0;padding:2rem;max-width:900px}
+    h1{margin:0 0 1rem}
+    .card{border:1px solid #ddd;border-radius:12px;padding:1rem;margin:1rem 0}
+    .row{display:flex;gap:.5rem;flex-wrap:wrap}
+    input,button{font-size:16px;padding:.6rem;border-radius:8px;border:1px solid #ccc}
+    button{cursor:pointer}
+    pre{background:#f8f8f8;padding:1rem;border-radius:8px;overflow:auto;max-height:320px}
+    label{font-weight:600;font-size:.95rem}
+    .hint{opacity:.7;font-size:.9rem}
   </style>
 </head>
 <body>
-  <header>
-    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-      <path d="M4 6h16M4 12h16M4 18h16" stroke="#61dafb" stroke-width="2" stroke-linecap="round"/>
-    </svg>
-    <h1>Laiyer – US Code Search</h1>
-  </header>
+  <h1>Laiyer – US Code Search</h1>
+  <p class="hint">Frontend calls your API on Render. If you see “Failed to fetch”, it’s a CORS/config issue.</p>
 
-  <main>
-    <div class="card pad stack">
-      <div class="row">
-        <input id="apiBase" class="input" placeholder="API base URL" value="https://laiyer.onrender.com" />
-        <button class="btn" onclick="ping()">Ping</button>
-      </div>
-      <div id="pingOut" class="muted"></div>
+  <div class="card">
+    <label>API Base</label>
+    <div class="row">
+      <input id="apiBase" style="min-width:420px" value="https://laiyer.onrender.com">
+      <button onclick="saveBase()">Use</button>
+      <button onclick="ping()">Ping</button>
     </div>
+    <pre id="pingResult">Click “Ping”.</pre>
+  </div>
 
-    <div style="height:12px"></div>
-
-    <div class="card pad stack">
-      <div class="row">
-        <input id="q" class="input" placeholder="Search (e.g., elements of perjury)" />
-        <button class="btn" onclick="doSearch()">Search</button>
-      </div>
-      <div id="searchOut" class="grid"></div>
+  <div class="card">
+    <label>Search</label>
+    <div class="row">
+      <input id="q" placeholder="e.g., elements of perjury" style="min-width:420px">
+      <button onclick="doSearch()">Search</button>
     </div>
+    <pre id="searchOut">Results will appear here.</pre>
+  </div>
 
-    <div style="height:12px"></div>
-
-    <div class="card pad stack">
-      <div class="row">
-        <input id="question" class="input" placeholder="Ask (e.g., What is perjury under federal law?)" />
-        <button class="btn" onclick="ask()">Ask</button>
-      </div>
-      <div id="answerOut" class="stack"></div>
+  <div class="card">
+    <label>Ask</label>
+    <div class="row">
+      <input id="askQ" placeholder="e.g., What is perjury under federal law?" style="min-width:420px">
+      <button onclick="doAsk()">Ask</button>
     </div>
+    <pre id="askOut">Answer will appear here.</pre>
+  </div>
 
-    <div style="height:12px"></div>
-
-    <div class="card pad stack">
-      <div class="stack">
-        <div class="row">
-          <input id="seedUrl" class="input" placeholder="Seed a URL (e.g., https://www.law.cornell.edu/uscode/text/18/1621)" />
-          <button class="btn" onclick="seed()">Ingest URL</button>
-        </div>
-        <div class="muted">Seeds the production Chroma on Render (disk-backed).</div>
-      </div>
-      <div id="seedOut" class="stack"></div>
+  <div class="card">
+    <label>Seed a URL</label>
+    <div class="row">
+      <input id="seedUrl" placeholder="https://www.law.cornell.edu/uscode/text/18/1621" style="min-width:420px">
+      <button onclick="ingestUrl()">Ingest URL</button>
+      <button onclick="listSources()">List Sources</button>
     </div>
-
-    <div style="height:12px"></div>
-
-    <div class="card pad stack">
-      <div class="row">
-        <button class="btn" onclick="listSources()">List Sources</button>
-        <span class="pill">debug</span>
-      </div>
-      <div id="listOut" class="stack"></div>
-    </div>
-  </main>
-
-  <footer>© Laiyer</footer>
+    <pre id="seedOut">Ingestion output will appear here.</pre>
+  </div>
 
   <script>
-    function base() { return document.getElementById('apiBase').value.trim().replace(/\/+$/,''); }
+    const LS_KEY = "laiyer_api_base";
+    function getBase(){ return document.getElementById("apiBase").value.trim(); }
+    function saveBase(){ localStorage.setItem(LS_KEY, getBase()); }
+
+    (function init(){
+      const saved = localStorage.getItem(LS_KEY);
+      if(saved) document.getElementById("apiBase").value = saved;
+    })();
+
     async function ping(){
-      const out = document.getElementById('pingOut');
-      out.textContent = 'Pinging...';
+      const base = getBase();
       try{
-        const r = await fetch(base()+'/', {cache:'no-store'});
-        out.textContent = 'Response: ' + await r.text();
-      }catch(e){ out.textContent = 'Error: ' + e; }
+        const r = await fetch(`${base}/`, {method:"GET"});
+        if(!r.ok) throw new Error(`HTTP ${r.status}`);
+        document.getElementById("pingResult").textContent = JSON.stringify(await r.json(), null, 2);
+      }catch(e){
+        document.getElementById("pingResult").textContent = `Error: ${e}`;
+      }
     }
 
-    function renderMatches(matches){
-      if(!matches || !matches.length) return '<div class="muted">No results.</div>';
-      return matches.map(m => `
-        <div class="result">
-          <div><a href="${m.url||'#'}" target="_blank" rel="noreferrer">${m.title||'(untitled)'}</a></div>
-          <div class="muted" style="margin-top:6px;">${m.snippet||''}</div>
-          <div class="muted" style="margin-top:6px;">score: ${typeof m.distance==='number'? m.distance.toFixed(3):''}</div>
-        </div>
-      `).join('');
+    async function postJSON(path, body){
+      const base = getBase();
+      const r = await fetch(`${base}${path}`, {
+        method:"POST",
+        headers:{ "Content-Type":"application/json" },
+        body: JSON.stringify(body ?? {})
+      });
+      if(!r.ok){
+        const text = await r.text().catch(()=>"(no body)");
+        throw new Error(`HTTP ${r.status} – ${text}`);
+      }
+      return r.json();
     }
 
     async function doSearch(){
-      const q = document.getElementById('q').value.trim();
-      const out = document.getElementById('searchOut');
-      if(!q){ out.innerHTML = '<div class="muted">Enter a query.</div>'; return; }
-      out.innerHTML = '<div class="muted">Searching...</div>';
+      const q = document.getElementById("q").value.trim();
       try{
-        const r = await fetch(base()+'/search', {
-          method:'POST',
-          headers:{'Content-Type':'application/json'},
-          body: JSON.stringify({ q, top_k: 5 })
-        });
-        const data = await r.json();
-        out.innerHTML = renderMatches(data.matches||data.results||[]);
+        const j = await postJSON("/search", { q, top_k: 3 });
+        document.getElementById("searchOut").textContent = JSON.stringify(j, null, 2);
       }catch(e){
-        out.innerHTML = '<div class="muted">Error: '+e+'</div>';
+        document.getElementById("searchOut").textContent = `Error: ${e}`;
       }
     }
 
-    function renderSources(sources){
-      if(!sources || !sources.length) return '<div class="muted">No sources yet.</div>';
-      return sources.map(s => `
-        <div class="result">
-          <div><a href="${s.url||'#'}" target="_blank" rel="noreferrer">${s.title||s.source_id}</a></div>
-          <div class="muted" style="margin-top:6px;">${s.source_id}</div>
-          <div class="muted" style="margin-top:6px;">chunks: ${s.count}</div>
-        </div>
-      `).join('');
-    }
-
-    async function ask(){
-      const question = document.getElementById('question').value.trim();
-      const out = document.getElementById('answerOut');
-      if(!question){ out.innerHTML = '<div class="muted">Enter a question.</div>'; return; }
-      out.innerHTML = '<div class="muted">Thinking...</div>';
+    async function doAsk(){
+      const question = document.getElementById("askQ").value.trim();
       try{
-        const r = await fetch(base()+'/query', {
-          method:'POST',
-          headers:{'Content-Type':'application/json'},
-          body: JSON.stringify({ question, top_k: 3 })
-        });
-        const data = await r.json();
-        const srcs = (data.sources||[]).map(s => `<a href="${s.url||'#'}" target="_blank">${s.title||s.source_id}</a>`).join(' • ');
-        out.innerHTML = `
-          <div class="result">
-            <div style="white-space:pre-wrap">${data.answer||'(no answer)'}</div>
-            <div class="muted" style="margin-top:8px">${srcs}</div>
-          </div>`;
+        const j = await postJSON("/query", { question, top_k: 3 });
+        document.getElementById("askOut").textContent = JSON.stringify(j, null, 2);
       }catch(e){
-        out.innerHTML = '<div class="muted">Error: '+e+'</div>';
+        document.getElementById("askOut").textContent = `Error: ${e}`;
       }
     }
 
-    async function seed(){
-      const url = document.getElementById('seedUrl').value.trim();
-      const out = document.getElementById('seedOut');
-      if(!url){ out.innerHTML = '<div class="muted">Enter a URL.</div>'; return; }
-      out.innerHTML = '<div class="muted">Seeding...</div>';
+    async function ingestUrl(){
+      const url = document.getElementById("seedUrl").value.trim();
       try{
-        const r = await fetch(base()+'/ingest/url', {
-          method:'POST',
-          headers:{'Content-Type':'application/json'},
-          body: JSON.stringify({ url })
-        });
-        const data = await r.json();
-        out.innerHTML = `<div class="result"><div>Seeded: ${data.title||data.source_id}</div><div class="muted">${data.added} chunk(s) added.</div></div>`;
+        const j = await postJSON("/ingest/url", { url });
+        document.getElementById("seedOut").textContent = JSON.stringify(j, null, 2);
       }catch(e){
-        out.innerHTML = '<div class="muted">Error: '+e+'</div>';
+        document.getElementById("seedOut").textContent = `Error: ${e}`;
       }
     }
 
     async function listSources(){
-      const out = document.getElementById('listOut');
-      out.innerHTML = '<div class="muted">Loading...</div>';
+      const base = getBase();
       try{
-        const r = await fetch(base()+'/debug/list', {cache:'no-store'});
-        const data = await r.json();
-        out.innerHTML = renderSources(data.sources||[]);
+        const r = await fetch(`${base}/debug/list`);
+        if(!r.ok) throw new Error(`HTTP ${r.status}`);
+        document.getElementById("seedOut").textContent = JSON.stringify(await r.json(), null, 2);
       }catch(e){
-        out.innerHTML = '<div class="muted">Error: '+e+'</div>';
+        document.getElementById("seedOut").textContent = `Error: ${e}`;
       }
     }
   </script>

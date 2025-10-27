@@ -7,6 +7,28 @@ from fastapi import FastAPI, UploadFile, File, Form, HTTPException
 from pydantic import BaseModel
 from bs4 import BeautifulSoup
 
+from fastapi.middleware.cors import CORSMiddleware
+
+app = FastAPI()
+
+# Allow Vercel + local dev. Use "*" while bringing up; tighten later.
+ALLOWED_ORIGINS = [
+    "*",                          # TEMP during bring-up
+    "https://laiyer.vercel.app",  # replace with your actual Vercel domain
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+    "http://localhost:5173",
+    "http://127.0.0.1:5173"
+]
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=ALLOWED_ORIGINS,
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
 # ---- OpenAI embeddings ----
 from openai import OpenAI
 OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY")

@@ -12,11 +12,15 @@ from bs4 import BeautifulSoup
 # ---------------------------
 # Config
 # ---------------------------
-VERCEL_ORIGIN = os.environ.get("FRONTEND_ORIGIN", "https://laiyer.vercel.app")
-ALLOWED_ORIGINS = [VERCEL_ORIGIN] if VERCEL_ORIGIN else ["*"]
+# Accept any *.vercel.app (previews), plus localhost.
+# You can further restrict later by setting FRONTEND_ORIGIN_REGEX.
+FRONTEND_ORIGIN_REGEX = os.environ.get(
+    "FRONTEND_ORIGIN_REGEX",
+    r"^https?://([a-z0-9-]+\.)*vercel\.app$"
+)
 
 ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN")  # required for admin routes
-ENABLE_INGEST = os.environ.get("ENABLE_INGEST", "false").lower() == "true"  # off by default in prod
+ENABLE_INGEST = os.environ.get("ENABLE_INGEST", "false").lower() == "true"
 CHROMA_PATH = os.environ.get("CHROMA_PATH", "./chroma_db")
 
 DISCLAIMER = (
@@ -25,18 +29,28 @@ DISCLAIMER = (
 )
 
 # ---------------------------
-# FastAPI app + CORS + preflight
+# FastAPI app + CORS
 # ---------------------------
 app = FastAPI(title="Laiyer API")
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=ALLOWED_ORIGINS,
+    allow_origin_regex=FRONTEND_ORIGIN_REGEX,   # allow *.vercel.app previews
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
+# Optional: local dev convenience (uncomment if needed)
+# app.add_middleware(
+#     CORSMiddleware,
+#     allow_origins=["http://localhost:3000","http://127.0.0.1:3000","http://localhost:5173","http://127.0.0.1:5173"],
+#     allow_credentials=False,
+#     allow_methods=["*"],
+#     allow_headers=["*"],
+# )
+
+# Small helper: respond OK to stray preflights (not strictly required because CORSMiddleware handles it)
 @app.options("/{rest_of_path:path}")
 def preflight_catchall(rest_of_path: str = ""):
     return Response(status_code=204)
@@ -125,20 +139,15 @@ def require_admin(x_admin_token: Optional[str]) -> None:
 
 def require_ingest_enabled() -> None:
     if not ENABLE_INGEST:
-        # hide existence of route when disabled
         raise HTTPException(status_code=404, detail="Not found")
 
 def make_citation(md: Dict[str, Any]) -> str:
-    """Return a short citation like `18 U.S.C. § 1621 (link)` when metadata is present."""
     title = (md or {}).get("title") or ""
     url = (md or {}).get("url")
     if not title:
         return ""
-    # Try to compress title like "18 U.S. Code § 1621 - Perjury generally | ..."
     short = title.split("|")[0].strip()
-    if url:
-        return f"{short} — {url}"
-    return short
+    return f"{short} — {url}" if url else short
 
 def log_query(question: str, answer_len: int, hits: int) -> None:
     try:
@@ -146,7 +155,6 @@ def log_query(question: str, answer_len: int, hits: int) -> None:
         with open("./logs/queries.log", "a", encoding="utf-8") as f:
             f.write(f"{uuid.uuid4()}|{question.strip()}|ans={answer_len}|hits={hits}\n")
     except Exception:
-        # do not crash the request if logging fails
         pass
 
 # ---------------------------
@@ -268,7 +276,6 @@ def query_answer(p: QueryPayload):
         log_query(p.question, 0, 0)
         return {"answer": f"I couldn't find any relevant passages yet.\n\n{DISCLAIMER}", "sources": []}
 
-    # Build a compact citation list to nudge the model and to return to the client
     citations = [make_citation(md) for md in metas]
     citations = [c for c in citations if c]
     cite_block = "\n".join(f"- {c}" for c in citations[:5]) if citations else ""
@@ -295,7 +302,6 @@ def query_answer(p: QueryPayload):
 
     log_query(p.question, len(final_answer), len(docs))
 
-    # include minimal source echoes
     sources = []
     for md in metas:
         sources.append({

@@ -1,27 +1,33 @@
-import os, sys, httpx
+import sys
+import json
+import httpx
 
-BASE = os.environ.get("API_BASE", "http://127.0.0.1:8000")
+API = "https://laiyer.onrender.com"
 
-def ingest_url(url: str, title: str = ""):
-    with httpx.Client(timeout=30) as s:
-        data = {"url": url}
-        if title:
-            data["title"] = title
-        r = s.post(f"{BASE}/ingest/url", data=data)
+def ingest_url(url: str, source_id: str | None = None):
+    payload = {"url": url}
+    if source_id:
+        payload["source_id"] = source_id
+    with httpx.Client(timeout=60) as s:
+        r = s.post(f"{API}/ingest/url", json=payload)
         r.raise_for_status()
-        print("OK ", url, " -> ", r.json())
+        return r.json()
 
-if __name__ == "__main__":
+def main():
     if len(sys.argv) < 2:
-        print("Usage: API_BASE=https://your-service.onrender.com python scripts/seed_remote.py urls.txt")
+        print("Usage: python scripts/seed_remote.py urls.txt")
         sys.exit(1)
     path = sys.argv[1]
-    with open(path) as f:
+    with open(path, "r") as f:
         for line in f:
-            u = line.strip()
-            if not u or u.startswith("#"):
+            url = line.strip()
+            if not url or url.startswith("#"):
                 continue
             try:
-                ingest_url(u)
+                resp = ingest_url(url)
+                print("OK ", url, " -> ", json.dumps(resp))
             except Exception as e:
-                print("ERR", u, "->", e)
+                print("ERR", url, " -> ", e)
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,32 @@
+{
+    "notes": "Add more sources over time. Each entry becomes one source_id in Chroma.",
+    "federal": [
+      {
+        "name": "USC Title 18 § 1001",
+        "source_id": "https://www.law.cornell.edu/uscode/text/18/1001",
+        "urls": ["https://www.law.cornell.edu/uscode/text/18/1001"]
+      },
+      {
+        "name": "USC Title 18 § 1621",
+        "source_id": "https://www.law.cornell.edu/uscode/text/18/1621",
+        "urls": ["https://www.law.cornell.edu/uscode/text/18/1621"]
+      }
+    ],
+    "states": [
+      {
+        "name": "California Civil Code (example placeholder)",
+        "source_id": "state:ca:civil:placeholder",
+        "urls": [
+          "https://leginfo.legislature.ca.gov/faces/codesTOCSelected.xhtml?tocCode=CIV"
+        ]
+      },
+      {
+        "name": "New York Penal Law (example placeholder)",
+        "source_id": "state:ny:penal:placeholder",
+        "urls": [
+          "https://www.nysenate.gov/legislation/laws/PEN"
+        ]
+      }
+    ]
+  }
+  

@@ -1,61 +1,67 @@
 import os
 import uuid
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any, List, Tuple
 
 import httpx
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import Response
 from pydantic import BaseModel
 from bs4 import BeautifulSoup
 
-from fastapi.middleware.cors import CORSMiddleware
-
+# ---------------------------
+# FastAPI app + CORS (preflight)
+# ---------------------------
 app = FastAPI()
 
-# Allow Vercel + local dev. Use "*" while bringing up; tighten later.
-ALLOWED_ORIGINS = [
-    "*",                          # TEMP during bring-up
-    "https://laiyer.vercel.app",  # replace with your actual Vercel domain
-    "http://localhost:3000",
-    "http://127.0.0.1:3000",
-    "http://localhost:5173",
-    "http://127.0.0.1:5173"
-]
+# During bring-up allow all; tighten later to your exact Vercel domain.
+ALLOWED_ORIGINS = ["*"]  # later: ["https://laiyer.vercel.app"]
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
     allow_credentials=False,
-    allow_methods=["*"],
+    allow_methods=["*"],  # includes OPTIONS
     allow_headers=["*"],
 )
 
-# ---- OpenAI embeddings ----
+# Catch-all OPTIONS to ensure browsers' preflight never 405s
+@app.options("/{rest_of_path:path}")
+def preflight_catchall(rest_of_path: str = ""):
+    return Response(status_code=204)
+
+# ---------------------------
+# OpenAI (embeddings + answer)
+# ---------------------------
 from openai import OpenAI
+
 OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY")
 if not OPENAI_API_KEY:
     raise RuntimeError("Missing OPENAI_API_KEY")
 openai_client = OpenAI(api_key=OPENAI_API_KEY)
+
 EMBED_MODEL = os.environ.get("OPENAI_EMBED_MODEL", "text-embedding-3-small")
+CHAT_MODEL = os.environ.get("OPENAI_MODEL", "gpt-4o-mini")
+
 
 def embed_text(text: str) -> List[float]:
     text = text.replace("\n", " ")
     resp = openai_client.embeddings.create(model=EMBED_MODEL, input=text)
     return resp.data[0].embedding
 
-# ---- Chroma (0.5.x) ----
+# ---------------------------
+# ChromaDB (0.5.x) persistent client
+# ---------------------------
 import chromadb
+
 CHROMA_PATH = os.environ.get("CHROMA_PATH", "./chroma_db")
-# Use disk-backed client on Render too (will persist across restarts only if you attach a disk)
+# On Render this persists only if you attach a disk. Otherwise it resets on redeploy.
 client = chromadb.PersistentClient(path=CHROMA_PATH)
-collection = client.get_or_create_collection(
-    name="laws",
-    metadata={"hnsw:space": "cosine"}
-)
+collection = client.get_or_create_collection(name="laws", metadata={"hnsw:space": "cosine"})
 
-app = FastAPI()
-
-
-# ---------- Models ----------
+# ---------------------------
+# Schemas
+# ---------------------------
 class IngestTextPayload(BaseModel):
     id: Optional[str] = None
     text: str
@@ -80,26 +86,23 @@ class QueryPayload(BaseModel):
 class DeletePayload(BaseModel):
     source_id: str
 
-
-# ---------- Helpers ----------
-def scrape_clean(url: str) -> tuple[str, str]:
+# ---------------------------
+# Helpers
+# ---------------------------
+def scrape_clean(url: str) -> Tuple[str, str]:
     with httpx.Client(timeout=30) as s:
         r = s.get(url, follow_redirects=True)
         r.raise_for_status()
         html = r.text
     soup = BeautifulSoup(html, "lxml")
-    if soup.title:
-        title = soup.title.text.strip()
-    else:
-        title = url
+    title = soup.title.text.strip() if soup.title else url
     for bad in soup(["script", "style", "noscript"]):
         bad.decompose()
     text = " ".join(soup.get_text(" ").split())
     return title, text
 
 def chunk_text(text: str, max_chars: int = 6000) -> List[str]:
-    # simple chunker for long pages
-    chunks = []
+    chunks: List[str] = []
     start = 0
     n = len(text)
     while start < n:
@@ -108,26 +111,27 @@ def chunk_text(text: str, max_chars: int = 6000) -> List[str]:
         start = end
     return chunks or [""]
 
-
-# ---------- Routes ----------
+# ---------------------------
+# Routes
+# ---------------------------
 @app.get("/")
 def root():
     return {"status": "ok"}
 
 @app.get("/debug/list")
 def debug_list():
-    # Pull a small sample and count by source_id (simple approach)
-    docs = collection.get(include=["metadatas"], limit=10000)  # adjust if needed
+    docs = collection.get(include=["metadatas"], limit=10000)
     counts: Dict[str, int] = {}
     titles: Dict[str, str] = {}
     urls: Dict[str, str] = {}
     if docs and docs.get("ids"):
         for md in docs["metadatas"]:
-            sid = (md or {}).get("source_id") or "unknown"
+            md = md or {}
+            sid = md.get("source_id") or "unknown"
             counts[sid] = counts.get(sid, 0) + 1
-            if "title" in (md or {}):
+            if "title" in md:
                 titles[sid] = md.get("title")
-            if "url" in (md or {}):
+            if "url" in md:
                 urls[sid] = md.get("url")
     out = []
     for sid, cnt in sorted(counts.items(), key=lambda x: -x[1]):
@@ -141,14 +145,13 @@ def debug_list():
 
 @app.post("/ingest/text")
 def ingest_text(p: IngestTextPayload):
-    # Note: chroma 0.5.x has no client.persist()
     doc_id = p.id or str(uuid.uuid4())
     emb = embed_text(p.text)
     metadata = {
         "source_id": p.source_id or "ad-hoc",
         "title": p.title,
         "url": p.url,
-        **(p.metadata or {})
+        **(p.metadata or {}),
     }
     collection.add(
         ids=[doc_id],
@@ -160,7 +163,6 @@ def ingest_text(p: IngestTextPayload):
 
 @app.post("/ingest/url")
 def ingest_url(p: IngestUrlPayload):
-    # Accept JSON body; your curl calls will work
     title, text = scrape_clean(p.url)
     chunks = chunk_text(text)
     ids = [str(uuid.uuid4()) for _ in chunks]
@@ -169,7 +171,7 @@ def ingest_url(p: IngestUrlPayload):
         "source_id": p.source_id or p.url,
         "title": p.title or title,
         "url": p.url,
-        "chunk_index": i
+        "chunk_index": i,
     } for i in range(len(chunks))]
     collection.add(
         ids=ids,
@@ -193,7 +195,7 @@ def ingest_file(file: UploadFile = File(...), title: Optional[str] = Form(None))
         "source_id": f"upload:{file.filename}",
         "title": title or file.filename,
         "url": None,
-        "chunk_index": i
+        "chunk_index": i,
     } for i in range(len(chunks))]
     collection.add(ids=ids, documents=chunks, metadatas=metadatas, embeddings=embs)
     return {"status": "ok", "source_id": f"upload:{file.filename}", "added": len(chunks)}
@@ -201,8 +203,12 @@ def ingest_file(file: UploadFile = File(...), title: Optional[str] = Form(None))
 @app.post("/search")
 def search(p: SearchPayload):
     q_emb = embed_text(p.q)
-    want = max(1, min(p.top_k, 20))  # keep it sane
-    res = collection.query(query_embeddings=[q_emb], n_results=want, include=["documents", "metadatas", "distances"])
+    want = max(1, min(p.top_k, 20))
+    res = collection.query(
+        query_embeddings=[q_emb],
+        n_results=want,
+        include=["documents", "metadatas", "distances"],
+    )
     matches = []
     if res and res.get("documents"):
         docs = res["documents"][0]
@@ -235,13 +241,12 @@ def query_answer(p: QueryPayload):
         f"QUESTION: {p.question}\n\nANSWER:"
     )
     comp = openai_client.chat.completions.create(
-        model=os.environ.get("OPENAI_MODEL", "gpt-4o-mini"),
+        model=CHAT_MODEL,
         messages=[{"role": "user", "content": prompt}],
         temperature=0.2,
     )
     answer = comp.choices[0].message.content
 
-    # include minimal source echoes
     sources = []
     metas = res.get("metadatas", [[]])[0] if res else []
     for md, d in zip(metas, docs):
@@ -249,12 +254,11 @@ def query_answer(p: QueryPayload):
             "source_id": (md or {}).get("source_id"),
             "title": (md or {}).get("title"),
             "url": (md or {}).get("url"),
-            "snippets": []
+            "snippets": [],
         })
     return {"answer": answer, "sources": sources}
 
 @app.post("/delete")
 def delete_source(p: DeletePayload):
-    # delete all docs with given source_id
     collection.delete(where={"source_id": p.source_id})
     return {"status": "ok", "deleted": p.source_id}

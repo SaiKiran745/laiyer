@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Laiyer – US Code Search</title>
+  <style>
+    :root { --bg:#0b0f14; --card:#121821; --muted:#9fb3c8; --text:#e8eef6; --accent:#61dafb; }
+    * { box-sizing:border-box; }
+    body { margin:0; font-family:system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif; background:var(--bg); color:var(--text); }
+    header { padding:24px; border-bottom:1px solid #1f2937; display:flex; align-items:center; gap:12px; }
+    header h1 { margin:0; font-size:20px; font-weight:600; letter-spacing:.2px; }
+    main { max-width:900px; margin:32px auto; padding:0 16px 64px; }
+    .card { background:var(--card); border:1px solid #1f2937; border-radius:16px; box-shadow:0 10px 30px rgba(0,0,0,.25); }
+    .row { display:flex; gap:12px; }
+    .stack { display:flex; flex-direction:column; gap:12px; }
+    .pad { padding:16px; }
+    .input { width:100%; padding:14px 16px; border-radius:12px; border:1px solid #273244; background:#0e141c; color:var(--text); outline:none; font-size:15px; }
+    .btn { padding:12px 16px; border-radius:12px; border:1px solid #273244; background:#0e141c; color:var(--text); cursor:pointer; font-weight:600; }
+    .btn:hover { border-color:#2f3c52; }
+    .grid { display:grid; grid-template-columns:1fr; gap:12px; }
+    .result { padding:12px; border-radius:12px; background:#0c121a; border:1px solid #182233; }
+    .muted { color:var(--muted); font-size:13px; }
+    .pill { display:inline-block; padding:3px 8px; border:1px solid #273244; border-radius:999px; font-size:12px; color:var(--muted); }
+    a { color:var(--accent); text-decoration:none; }
+    a:hover { text-decoration:underline; }
+    footer { opacity:.6; font-size:12px; text-align:center; padding:24px; }
+    @media (min-width:860px){ .grid{ grid-template-columns: 1fr 1fr; } }
+  </style>
+</head>
+<body>
+  <header>
+    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <path d="M4 6h16M4 12h16M4 18h16" stroke="#61dafb" stroke-width="2" stroke-linecap="round"/>
+    </svg>
+    <h1>Laiyer – US Code Search</h1>
+  </header>
+
+  <main>
+    <div class="card pad stack">
+      <div class="row">
+        <input id="apiBase" class="input" placeholder="API base URL" value="https://laiyer.onrender.com" />
+        <button class="btn" onclick="ping()">Ping</button>
+      </div>
+      <div id="pingOut" class="muted"></div>
+    </div>
+
+    <div style="height:12px"></div>
+
+    <div class="card pad stack">
+      <div class="row">
+        <input id="q" class="input" placeholder="Search (e.g., elements of perjury)" />
+        <button class="btn" onclick="doSearch()">Search</button>
+      </div>
+      <div id="searchOut" class="grid"></div>
+    </div>
+
+    <div style="height:12px"></div>
+
+    <div class="card pad stack">
+      <div class="row">
+        <input id="question" class="input" placeholder="Ask (e.g., What is perjury under federal law?)" />
+        <button class="btn" onclick="ask()">Ask</button>
+      </div>
+      <div id="answerOut" class="stack"></div>
+    </div>
+
+    <div style="height:12px"></div>
+
+    <div class="card pad stack">
+      <div class="stack">
+        <div class="row">
+          <input id="seedUrl" class="input" placeholder="Seed a URL (e.g., https://www.law.cornell.edu/uscode/text/18/1621)" />
+          <button class="btn" onclick="seed()">Ingest URL</button>
+        </div>
+        <div class="muted">Seeds the production Chroma on Render (disk-backed).</div>
+      </div>
+      <div id="seedOut" class="stack"></div>
+    </div>
+
+    <div style="height:12px"></div>
+
+    <div class="card pad stack">
+      <div class="row">
+        <button class="btn" onclick="listSources()">List Sources</button>
+        <span class="pill">debug</span>
+      </div>
+      <div id="listOut" class="stack"></div>
+    </div>
+  </main>
+
+  <footer>© Laiyer</footer>
+
+  <script>
+    function base() { return document.getElementById('apiBase').value.trim().replace(/\/+$/,''); }
+    async function ping(){
+      const out = document.getElementById('pingOut');
+      out.textContent = 'Pinging...';
+      try{
+        const r = await fetch(base()+'/', {cache:'no-store'});
+        out.textContent = 'Response: ' + await r.text();
+      }catch(e){ out.textContent = 'Error: ' + e; }
+    }
+
+    function renderMatches(matches){
+      if(!matches || !matches.length) return '<div class="muted">No results.</div>';
+      return matches.map(m => `
+        <div class="result">
+          <div><a href="${m.url||'#'}" target="_blank" rel="noreferrer">${m.title||'(untitled)'}</a></div>
+          <div class="muted" style="margin-top:6px;">${m.snippet||''}</div>
+          <div class="muted" style="margin-top:6px;">score: ${typeof m.distance==='number'? m.distance.toFixed(3):''}</div>
+        </div>
+      `).join('');
+    }
+
+    async function doSearch(){
+      const q = document.getElementById('q').value.trim();
+      const out = document.getElementById('searchOut');
+      if(!q){ out.innerHTML = '<div class="muted">Enter a query.</div>'; return; }
+      out.innerHTML = '<div class="muted">Searching...</div>';
+      try{
+        const r = await fetch(base()+'/search', {
+          method:'POST',
+          headers:{'Content-Type':'application/json'},
+          body: JSON.stringify({ q, top_k: 5 })
+        });
+        const data = await r.json();
+        out.innerHTML = renderMatches(data.matches||data.results||[]);
+      }catch(e){
+        out.innerHTML = '<div class="muted">Error: '+e+'</div>';
+      }
+    }
+
+    function renderSources(sources){
+      if(!sources || !sources.length) return '<div class="muted">No sources yet.</div>';
+      return sources.map(s => `
+        <div class="result">
+          <div><a href="${s.url||'#'}" target="_blank" rel="noreferrer">${s.title||s.source_id}</a></div>
+          <div class="muted" style="margin-top:6px;">${s.source_id}</div>
+          <div class="muted" style="margin-top:6px;">chunks: ${s.count}</div>
+        </div>
+      `).join('');
+    }
+
+    async function ask(){
+      const question = document.getElementById('question').value.trim();
+      const out = document.getElementById('answerOut');
+      if(!question){ out.innerHTML = '<div class="muted">Enter a question.</div>'; return; }
+      out.innerHTML = '<div class="muted">Thinking...</div>';
+      try{
+        const r = await fetch(base()+'/query', {
+          method:'POST',
+          headers:{'Content-Type':'application/json'},
+          body: JSON.stringify({ question, top_k: 3 })
+        });
+        const data = await r.json();
+        const srcs = (data.sources||[]).map(s => `<a href="${s.url||'#'}" target="_blank">${s.title||s.source_id}</a>`).join(' • ');
+        out.innerHTML = `
+          <div class="result">
+            <div style="white-space:pre-wrap">${data.answer||'(no answer)'}</div>
+            <div class="muted" style="margin-top:8px">${srcs}</div>
+          </div>`;
+      }catch(e){
+        out.innerHTML = '<div class="muted">Error: '+e+'</div>';
+      }
+    }
+
+    async function seed(){
+      const url = document.getElementById('seedUrl').value.trim();
+      const out = document.getElementById('seedOut');
+      if(!url){ out.innerHTML = '<div class="muted">Enter a URL.</div>'; return; }
+      out.innerHTML = '<div class="muted">Seeding...</div>';
+      try{
+        const r = await fetch(base()+'/ingest/url', {
+          method:'POST',
+          headers:{'Content-Type':'application/json'},
+          body: JSON.stringify({ url })
+        });
+        const data = await r.json();
+        out.innerHTML = `<div class="result"><div>Seeded: ${data.title||data.source_id}</div><div class="muted">${data.added} chunk(s) added.</div></div>`;
+      }catch(e){
+        out.innerHTML = '<div class="muted">Error: '+e+'</div>';
+      }
+    }
+
+    async function listSources(){
+      const out = document.getElementById('listOut');
+      out.innerHTML = '<div class="muted">Loading...</div>';
+      try{
+        const r = await fetch(base()+'/debug/list', {cache:'no-store'});
+        const data = await r.json();
+        out.innerHTML = renderSources(data.sources||[]);
+      }catch(e){
+        out.innerHTML = '<div class="muted">Error: '+e+'</div>';
+      }
+    }
+  </script>
+</body>
+</html>

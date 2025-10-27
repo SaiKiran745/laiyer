@@ -1,242 +1,238 @@
 import os
-from typing import List, Optional, Dict, Any
+import uuid
+from typing import Optional, Dict, Any, List
 
-from fastapi import FastAPI, UploadFile, File, Form
-from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
 import httpx
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException
+from pydantic import BaseModel
 from bs4 import BeautifulSoup
-from pypdf import PdfReader
 
+# ---- OpenAI embeddings ----
+from openai import OpenAI
+OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY")
+if not OPENAI_API_KEY:
+    raise RuntimeError("Missing OPENAI_API_KEY")
+openai_client = OpenAI(api_key=OPENAI_API_KEY)
+EMBED_MODEL = os.environ.get("OPENAI_EMBED_MODEL", "text-embedding-3-small")
+
+def embed_text(text: str) -> List[float]:
+    text = text.replace("\n", " ")
+    resp = openai_client.embeddings.create(model=EMBED_MODEL, input=text)
+    return resp.data[0].embedding
+
+# ---- Chroma (0.5.x) ----
 import chromadb
-from chromadb.config import Settings
-
-# ======= Env & Config =======
-OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
-OPENAI_EMBED_MODEL = os.environ.get("OPENAI_EMBED_MODEL", "text-embedding-3-small")
-CHROMA_DB_DIR = os.environ.get("CHROMA_DB_DIR", "./chroma_db")
-CORS_ORIGINS = [o.strip() for o in os.environ.get("CORS_ORIGINS", "http://localhost:5173").split(",") if o.strip()]
-
-os.environ.setdefault("CHROMA_TELEMETRY_DISABLED", "1")
-os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
-
-# ======= FastAPI =======
-app = FastAPI(title="Laiyer API", version="1.0")
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=CORS_ORIGINS or ["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-# ======= Vector DB (Chroma) =======
-client = chromadb.Client(
-    Settings(
-        anonymized_telemetry=False,
-        persist_directory=CHROMA_DB_DIR,
-    )
-)
-COLLECTION_NAME = "laws"
+CHROMA_PATH = os.environ.get("CHROMA_PATH", "./chroma_db")
+# Use disk-backed client on Render too (will persist across restarts only if you attach a disk)
+client = chromadb.PersistentClient(path=CHROMA_PATH)
 collection = client.get_or_create_collection(
-    name=COLLECTION_NAME,
-    metadata={"hnsw:space": "cosine"},
+    name="laws",
+    metadata={"hnsw:space": "cosine"}
 )
 
-# ======= Schemas =======
-class QueryBody(BaseModel):
-    question: str
-    top_k: int = 3
+app = FastAPI()
 
-class SearchBody(BaseModel):
+
+# ---------- Models ----------
+class IngestTextPayload(BaseModel):
+    id: Optional[str] = None
+    text: str
+    metadata: Optional[Dict[str, Any]] = None
+    title: Optional[str] = None
+    url: Optional[str] = None
+    source_id: Optional[str] = "ad-hoc"
+
+class IngestUrlPayload(BaseModel):
+    url: str
+    title: Optional[str] = None
+    source_id: Optional[str] = None
+
+class SearchPayload(BaseModel):
     q: str
     top_k: int = 5
 
-class IngestTextBody(BaseModel):
-    id: str
-    text: str
-    metadata: Optional[Dict[str, Any]] = None
+class QueryPayload(BaseModel):
+    question: str
+    top_k: int = 3
 
-class DeleteBody(BaseModel):
-    source_id: str  # could be 'ad-hoc' or a specific URL/source key
-
-
-# ======= Helpers =======
-def embed_texts(texts: List[str]) -> List[List[float]]:
-    """
-    Uses OpenAI embeddings via Chroma's built-in OpenAIEmbeddingFunction indirectly.
-    We’ll request embedding through Chroma client; if you prefer direct OpenAI,
-    swap this with explicit openai call and pass embeddings=... to add().
-    """
-    # Chroma 0.5.x prefers you to pass documents only and it will embed with default EF
-    # but to keep full control over model, we will use collection.add with 'documents'
-    # and let your Chroma server-side EF (default OpenAI) handle embedding using OPENAI_API_KEY/OPENAI_EMBED_MODEL envs.
-    # If you configured a local embedding function, adjust here accordingly.
-    # For safety: we return placeholder; Chroma will embed internally when adding documents only.
-    # Returning [] because we do not pass embeddings param when adding.
-    return []
+class DeletePayload(BaseModel):
+    source_id: str
 
 
-def chunk(text: str, max_chars: int = 2000) -> List[str]:
-    parts = []
-    cur = []
-    count = 0
-    for para in text.splitlines():
-        para = para.strip()
-        if not para:
-            continue
-        if count + len(para) + 1 > max_chars and cur:
-            parts.append("\n".join(cur))
-            cur = [para]
-            count = len(para)
-        else:
-            cur.append(para)
-            count += len(para) + 1
-    if cur:
-        parts.append("\n".join(cur))
-    return parts
+# ---------- Helpers ----------
+def scrape_clean(url: str) -> tuple[str, str]:
+    with httpx.Client(timeout=30) as s:
+        r = s.get(url, follow_redirects=True)
+        r.raise_for_status()
+        html = r.text
+    soup = BeautifulSoup(html, "lxml")
+    if soup.title:
+        title = soup.title.text.strip()
+    else:
+        title = url
+    for bad in soup(["script", "style", "noscript"]):
+        bad.decompose()
+    text = " ".join(soup.get_text(" ").split())
+    return title, text
+
+def chunk_text(text: str, max_chars: int = 6000) -> List[str]:
+    # simple chunker for long pages
+    chunks = []
+    start = 0
+    n = len(text)
+    while start < n:
+        end = min(start + max_chars, n)
+        chunks.append(text[start:end])
+        start = end
+    return chunks or [""]
 
 
-def add_document(doc_id: str, text: str, metadata: Optional[Dict[str, Any]]):
-    chunks = chunk(text)
-    ids = [f"{doc_id}#chunk_{i}" for i in range(len(chunks))]
-    metadatas = [
-        dict(metadata or {}, source_id=metadata.get("url") if metadata and "url" in metadata else metadata.get("source_id", "ad-hoc"))
-        for _ in chunks
-    ]
-    collection.add(ids=ids, documents=chunks, metadatas=metadatas)
-
-
-# ======= Endpoints =======
+# ---------- Routes ----------
 @app.get("/")
 def root():
     return {"status": "ok"}
 
-@app.get("/health")
-def health():
-    return {"ok": True}
-
-@app.get("/debug/collections")
-def debug_collections():
-    return {"collections": [c.name for c in client.list_collections()]}
-
 @app.get("/debug/list")
 def debug_list():
-    # Summarize sources by metadata.source_id (url or 'ad-hoc')
-    results = collection.get(include=["metadatas", "documents"], limit=10000)
-    sources: Dict[str, Dict[str, Any]] = {}
-    for md, doc in zip(results.get("metadatas", []), results.get("documents", [])):
-        src = (md or {}).get("source_id", "ad-hoc")
-        title = (md or {}).get("title")
-        url = (md or {}).get("url")
-        if src not in sources:
-            sources[src] = {"source_id": src, "title": title, "url": url, "count": 0}
-        sources[src]["count"] += 1
-    return {"sources": list(sources.values())}
+    # Pull a small sample and count by source_id (simple approach)
+    docs = collection.get(include=["metadatas"], limit=10000)  # adjust if needed
+    counts: Dict[str, int] = {}
+    titles: Dict[str, str] = {}
+    urls: Dict[str, str] = {}
+    if docs and docs.get("ids"):
+        for md in docs["metadatas"]:
+            sid = (md or {}).get("source_id") or "unknown"
+            counts[sid] = counts.get(sid, 0) + 1
+            if "title" in (md or {}):
+                titles[sid] = md.get("title")
+            if "url" in (md or {}):
+                urls[sid] = md.get("url")
+    out = []
+    for sid, cnt in sorted(counts.items(), key=lambda x: -x[1]):
+        out.append({
+            "source_id": sid,
+            "count": cnt,
+            "title": titles.get(sid),
+            "url": urls.get(sid),
+        })
+    return {"sources": out}
 
 @app.post("/ingest/text")
-def ingest_text(body: IngestTextBody):
-    add_document(body.id, body.text, body.metadata or {})
-    client.persist()
-    return {"status": "ok", "id": body.id}
+def ingest_text(p: IngestTextPayload):
+    # Note: chroma 0.5.x has no client.persist()
+    doc_id = p.id or str(uuid.uuid4())
+    emb = embed_text(p.text)
+    metadata = {
+        "source_id": p.source_id or "ad-hoc",
+        "title": p.title,
+        "url": p.url,
+        **(p.metadata or {})
+    }
+    collection.add(
+        ids=[doc_id],
+        documents=[p.text],
+        metadatas=[metadata],
+        embeddings=[emb],
+    )
+    return {"status": "ok", "id": doc_id}
 
 @app.post("/ingest/url")
-def ingest_url(url: str = Form(...), source_id: Optional[str] = Form(None), title: Optional[str] = Form(None)):
-    with httpx.Client(timeout=30) as s:
-        resp = s.get(url)
-        resp.raise_for_status()
-        html = resp.text
-
-    soup = BeautifulSoup(html, "lxml")
-    page_title = title or (soup.title.string.strip() if soup.title and soup.title.string else url)
-
-    # Grab visible text only (basic)
-    for script in soup(["script", "style", "noscript"]):
-        script.extract()
-    text = soup.get_text(separator="\n")
-    text = "\n".join([ln.strip() for ln in text.splitlines() if ln.strip()])
-
-    meta = {"title": page_title, "url": url, "source_id": source_id or url}
-    add_document(url, text, meta)
-    client.persist()
-    return {"status": "ok", "id": url, "title": page_title}
+def ingest_url(p: IngestUrlPayload):
+    # Accept JSON body; your curl calls will work
+    title, text = scrape_clean(p.url)
+    chunks = chunk_text(text)
+    ids = [str(uuid.uuid4()) for _ in chunks]
+    embs = [embed_text(c) for c in chunks]
+    metadata = [{
+        "source_id": p.source_id or p.url,
+        "title": p.title or title,
+        "url": p.url,
+        "chunk_index": i
+    } for i in range(len(chunks))]
+    collection.add(
+        ids=ids,
+        documents=chunks,
+        metadatas=metadata,
+        embeddings=embs,
+    )
+    return {"status": "ok", "source_id": p.source_id or p.url, "title": p.title or title, "added": len(chunks)}
 
 @app.post("/ingest/file")
-async def ingest_file(file: UploadFile = File(...), title: Optional[str] = Form(None), source_id: Optional[str] = Form(None)):
-    content = await file.read()
-    text = ""
-    if file.filename.lower().endswith(".pdf"):
-        from io import BytesIO
-        pdf = PdfReader(BytesIO(content))
-        for page in pdf.pages:
-            text += page.extract_text() or ""
-            text += "\n"
-    else:
-        # treat as text
-        text = content.decode("utf-8", errors="ignore")
-
-    meta = {"title": title or file.filename, "source_id": source_id or f"file:{file.filename}"}
-    add_document(file.filename, text, meta)
-    client.persist()
-    return {"status": "ok", "id": file.filename, "title": meta["title"]}
+def ingest_file(file: UploadFile = File(...), title: Optional[str] = Form(None)):
+    try:
+        content_bytes = file.file.read()
+        content = content_bytes.decode("utf-8", errors="ignore")
+    except Exception:
+        raise HTTPException(status_code=400, detail="Only utf-8 text files supported in this endpoint.")
+    chunks = chunk_text(content)
+    ids = [str(uuid.uuid4()) for _ in chunks]
+    embs = [embed_text(c) for c in chunks]
+    metadatas = [{
+        "source_id": f"upload:{file.filename}",
+        "title": title or file.filename,
+        "url": None,
+        "chunk_index": i
+    } for i in range(len(chunks))]
+    collection.add(ids=ids, documents=chunks, metadatas=metadatas, embeddings=embs)
+    return {"status": "ok", "source_id": f"upload:{file.filename}", "added": len(chunks)}
 
 @app.post("/search")
-def search(body: SearchBody):
-    res = collection.query(query_texts=[body.q], n_results=body.top_k, include=["documents", "metadatas", "distances"])
+def search(p: SearchPayload):
+    q_emb = embed_text(p.q)
+    want = max(1, min(p.top_k, 20))  # keep it sane
+    res = collection.query(query_embeddings=[q_emb], n_results=want, include=["documents", "metadatas", "distances"])
     matches = []
-    for doc, md, dist in zip(res.get("documents", [[]])[0], res.get("metadatas", [[]])[0], res.get("distances", [[]])[0]):
-        matches.append({
-            "title": (md or {}).get("title"),
-            "url": (md or {}).get("url"),
-            "distance": float(dist),
-            "snippet": (doc or "")[:600],
-            "source_id": (md or {}).get("source_id", "ad-hoc"),
-        })
+    if res and res.get("documents"):
+        docs = res["documents"][0]
+        metas = res["metadatas"][0]
+        dists = res["distances"][0]
+        for doc, md, dist in zip(docs, metas, dists):
+            matches.append({
+                "title": (md or {}).get("title"),
+                "url": (md or {}).get("url"),
+                "source_id": (md or {}).get("source_id"),
+                "snippet": (doc[:400] + "…") if doc and len(doc) > 400 else doc,
+                "distance": float(dist),
+            })
     return {"matches": matches}
 
 @app.post("/query")
-def query(body: QueryBody):
-    # Retrieve top contexts
-    res = collection.query(
-        query_texts=[body.question],
-        n_results=body.top_k,
-        include=["documents", "metadatas", "distances"]
+def query_answer(p: QueryPayload):
+    q_emb = embed_text(p.question)
+    want = max(1, min(p.top_k, 8))
+    res = collection.query(query_embeddings=[q_emb], n_results=want, include=["documents", "metadatas"])
+    docs = res.get("documents", [[]])[0] if res else []
+    if not docs:
+        return {"answer": "I couldn't find any relevant passages yet.", "sources": []}
+
+    context = "\n\n".join(d[:1500] for d in docs if d)[:4000]
+    prompt = (
+        "Use the following legal passages to answer the user's question. "
+        "Be precise and concise. If unsure, say you don't know.\n\n"
+        f"PASSAGES:\n{context}\n\n"
+        f"QUESTION: {p.question}\n\nANSWER:"
     )
-    contexts = res.get("documents", [[]])[0]
-    metas = res.get("metadatas", [[]])[0]
-    dists = res.get("distances", [[]])[0]
+    comp = openai_client.chat.completions.create(
+        model=os.environ.get("OPENAI_MODEL", "gpt-4o-mini"),
+        messages=[{"role": "user", "content": prompt}],
+        temperature=0.2,
+    )
+    answer = comp.choices[0].message.content
 
-    # Naive, deterministic “answer” synthesis from retrieved text
-    # (You can swap this with an OpenAI call later if you prefer.)
-    answer = ""
-    if contexts:
-        # Compose a short answer using the first context block
-        first = contexts[0] or ""
-        # Trim noisy header/footer if present
-        answer = first[:650]
-
+    # include minimal source echoes
     sources = []
-    for md, dist in zip(metas or [], dists or []):
+    metas = res.get("metadatas", [[]])[0] if res else []
+    for md, d in zip(metas, docs):
         sources.append({
-            "source_id": (md or {}).get("source_id", "ad-hoc"),
+            "source_id": (md or {}).get("source_id"),
             "title": (md or {}).get("title"),
             "url": (md or {}).get("url"),
-            "snippets": [],
-            "distance": float(dist),
+            "snippets": []
         })
-
-    return {"answer": answer or "No answer found.", "sources": sources}
+    return {"answer": answer, "sources": sources}
 
 @app.post("/delete")
-def delete(body: DeleteBody):
-    # delete by metadata source_id
-    results = collection.get(include=["metadatas", "ids"], limit=10000)
-    ids_to_delete = []
-    for md, _id in zip(results.get("metadatas", []), results.get("ids", [])):
-        if (md or {}).get("source_id") == body.source_id:
-            ids_to_delete.append(_id)
-    if ids_to_delete:
-        collection.delete(ids=ids_to_delete)
-        client.persist()
-    return {"status": "ok", "deleted": body.source_id}
+def delete_source(p: DeletePayload):
+    # delete all docs with given source_id
+    collection.delete(where={"source_id": p.source_id})
+    return {"status": "ok", "deleted": p.source_id}

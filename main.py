@@ -1,23 +1,23 @@
 import os, uuid, logging
 from typing import Optional, Dict, Any, List
 
-# NEW: load .env before reading env vars
-try:
-    from dotenv import load_dotenv
-    load_dotenv(override=False)
-except Exception:
-    pass
-
 import httpx
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Header
 from pydantic import BaseModel
 from bs4 import BeautifulSoup
 from fastapi.middleware.cors import CORSMiddleware
 from openai import OpenAI
-from dotenv import load_dotenv
-load_dotenv()
+
 # ----- App -----
 app = FastAPI()
+
+# Mount /ask router
+try:
+    from app.routes_ask import router as ask_router
+    app.include_router(ask_router)
+except Exception as e:
+    # Do not crash startup; show why /ask might be missing
+    print(f"[boot] warn: failed to load /ask router: {type(e).__name__}: {e}")
 
 # ----- Config -----
 OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY")
@@ -29,21 +29,24 @@ EMBED_MODEL = os.environ.get("OPENAI_EMBED_MODEL", "text-embedding-3-small")
 CHAT_MODEL  = os.environ.get("OPENAI_MODEL", "gpt-4o-mini")
 
 ENABLE_INGEST = os.environ.get("ENABLE_INGEST", "false").lower() == "true"
-ADMIN_TOKEN_ENV = os.environ.get("ADMIN_TOKEN")
+ADMIN_TOKEN_ENV = os.environ.get("ADMIN_TOKEN")  # required if ingestion enabled
 
-# Optional query logging
+# Optional query logging (anonymous)
 LOG_QUERIES = os.environ.get("LOG_QUERIES", "true").lower() == "true"
 LOG_FILE = os.environ.get("QUERY_LOG_FILE", "queries.log")
 if LOG_QUERIES:
-    logging.basicConfig(level=logging.INFO, format="%(message)s",
-                        handlers=[logging.FileHandler(LOG_FILE), logging.StreamHandler()])
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(message)s",
+        handlers=[logging.FileHandler(LOG_FILE), logging.StreamHandler()],
+    )
 
 # ----- CORS -----
 ALLOWED_ORIGINS = [
     "*",
     "https://laiyer.vercel.app",
     "http://localhost:3000", "http://127.0.0.1:3000",
-    "http://localhost:5173", "http://127.0.0.1:5173"
+    "http://localhost:5173", "http://127.0.0.1:5173",
 ]
 app.add_middleware(
     CORSMiddleware,
@@ -55,6 +58,8 @@ app.add_middleware(
 
 # ----- Chroma -----
 import chromadb
+
+# IMPORTANT for Render: point to a writable path
 CHROMA_PATH = os.environ.get("CHROMA_PATH", "./chroma_db")
 client = chromadb.PersistentClient(path=CHROMA_PATH)
 collection = client.get_or_create_collection(name="laws", metadata={"hnsw:space": "cosine"})
@@ -90,7 +95,7 @@ def embed_text(text: str) -> List[float]:
     resp = openai_client.embeddings.create(model=EMBED_MODEL, input=text)
     return resp.data[0].embedding
 
-def _admin_required(x_admin_token: Optional[str] = Header(None)):
+def admin_required(x_admin_token: Optional[str] = Header(None)):
     if not ENABLE_INGEST:
         raise HTTPException(status_code=403, detail="Ingestion disabled")
     if not ADMIN_TOKEN_ENV or x_admin_token != ADMIN_TOKEN_ENV:
@@ -123,19 +128,26 @@ def root():
 
 @app.get("/debug/info")
 def debug_info():
+    # quick sanity endpoint for prod
+    count = 0
     try:
-        cnt = collection.count()
+        got = collection.get(limit=1)
+        ids = (got or {}).get("ids") or []
+        count = len(ids)
     except Exception:
-        cnt = -1
+        pass
     return {
         "ENABLE_INGEST": ENABLE_INGEST,
         "CHROMA_PATH": CHROMA_PATH,
         "collection": "laws",
-        "doc_count": cnt
+        "doc_count": count,
     }
 
 @app.get("/debug/list")
 def debug_list(x_admin_token: Optional[str] = Header(None)):
+    if ENABLE_INGEST:
+        if not ADMIN_TOKEN_ENV or x_admin_token != ADMIN_TOKEN_ENV:
+            raise HTTPException(status_code=401, detail="Unauthorized")
     docs = collection.get(include=["metadatas"], limit=10000)
     counts: Dict[str, int] = {}
     titles: Dict[str, str] = {}
@@ -155,7 +167,7 @@ def debug_list(x_admin_token: Optional[str] = Header(None)):
 
 @app.post("/ingest/text")
 def ingest_text(p: IngestTextPayload, x_admin_token: Optional[str] = Header(None)):
-    _admin_required(x_admin_token)
+    admin_required(x_admin_token)
     doc_id = p.id or str(uuid.uuid4())
     emb = embed_text(p.text)
     metadata = {"source_id": p.source_id or "ad-hoc", "title": p.title, "url": p.url, **(p.metadata or {})}
@@ -164,7 +176,7 @@ def ingest_text(p: IngestTextPayload, x_admin_token: Optional[str] = Header(None
 
 @app.post("/ingest/url")
 def ingest_url(p: IngestUrlPayload, x_admin_token: Optional[str] = Header(None)):
-    _admin_required(x_admin_token)
+    admin_required(x_admin_token)
     title, text = scrape_clean(p.url)
     chunks = chunk_text(text)
     ids = [str(uuid.uuid4()) for _ in chunks]
@@ -180,7 +192,7 @@ def ingest_url(p: IngestUrlPayload, x_admin_token: Optional[str] = Header(None))
 
 @app.post("/ingest/file")
 def ingest_file(file: UploadFile = File(...), title: Optional[str] = Form(None), x_admin_token: Optional[str] = Header(None)):
-    _admin_required(x_admin_token)
+    admin_required(x_admin_token)
     try:
         content_bytes = file.file.read()
         content = content_bytes.decode("utf-8", errors="ignore")
@@ -200,12 +212,10 @@ def ingest_file(file: UploadFile = File(...), title: Optional[str] = Form(None),
 
 @app.post("/search")
 def search(p: SearchPayload):
-    if LOG_QUERIES:
-        logging.info(f"[search] {p.q}")
+    logging.info(f"[search] {p.q}")
     q_emb = embed_text(p.q)
     want = max(1, min(p.top_k, 20))
-    res = collection.query(query_embeddings=[q_emb], n_results=want,
-                           include=["documents", "metadatas", "distances"])
+    res = collection.query(query_embeddings=[q_emb], n_results=want, include=["documents", "metadatas", "distances"])
     matches = []
     if res and res.get("documents"):
         docs = res["documents"][0]
@@ -262,6 +272,6 @@ def query_answer(p: QueryPayload):
 
 @app.post("/delete")
 def delete_source(p: DeletePayload, x_admin_token: Optional[str] = Header(None)):
-    _admin_required(x_admin_token)
+    admin_required(x_admin_token)
     collection.delete(where={"source_id": p.source_id})
     return {"status": "ok", "deleted": p.source_id}

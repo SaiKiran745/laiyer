@@ -2,69 +2,74 @@
 <html>
 <head>
   <meta charset="utf-8" />
-  <title>Laiyer – US Code Search</title>
-  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Laiyer – Legal Info Chat</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
   <style>
-    body { font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; margin: 24px; max-width: 900px; }
-    h1 { margin-bottom: 8px; }
-    label { display:block; margin-top:16px; font-weight:600; }
-    input { width:100%; padding:8px; font-size:14px; }
-    button { margin-top:8px; padding:8px 12px; cursor:pointer; }
-    pre { background:#111; color:#0f0; padding:12px; overflow:auto; white-space:pre-wrap; }
-    .row { display:flex; gap:8px; align-items:center; }
-    .row > * { flex:1; }
-    small { color:#666; }
-    footer { margin-top: 24px; color:#555; font-size:13px; }
+    body{font-family:system-ui,Arial,sans-serif;max-width:820px;margin:24px auto;padding:0 12px}
+    header{margin-bottom:12px}
+    #log{border:1px solid #ddd;border-radius:8px;padding:12px;min-height:240px;white-space:pre-wrap}
+    .msg{margin:8px 0}
+    .you{color:#111}
+    .bot{color:#183153}
+    .meta{font-size:12px;color:#666;margin-top:6px}
+    input,button{font-size:16px}
+    #q{width:100%;padding:10px;border:1px solid #ccc;border-radius:6px}
+    #send{margin-top:8px;padding:10px 14px;border-radius:6px;border:1px solid #333;background:#111;color:#fff;cursor:pointer}
   </style>
 </head>
 <body>
-  <h1>Laiyer – US Code Search</h1>
-  <p><small>Public UI supports <b>Search</b> and <b>Ask</b>. Ingestion is backend/admin only.</small></p>
+  <header>
+    <h1>🧑‍⚖️ Laiyer</h1>
+    <p>Ask about statutes. (General information only — not legal advice.)</p>
+  </header>
 
-  <label>API Base</label>
-  <div class="row">
-    <input id="apiBase" value="https://laiyer.onrender.com" />
-    <button onclick="ping()">Use</button>
+  <div id="log"></div>
+  <div style="margin-top:12px">
+    <input id="q" placeholder="e.g., What does BPC § 7050 say?" />
+    <button id="send">Ask</button>
   </div>
-  <pre id="pingOut">{ "status": "ok" }</pre>
-
-  <label>Search</label>
-  <div class="row">
-    <input id="q" placeholder="elements of perjury" />
-    <button onclick="search()">Search</button>
-  </div>
-  <pre id="searchOut">Search output will appear here.</pre>
-
-  <label>Ask</label>
-  <div class="row">
-    <input id="question" placeholder="e.g., What is perjury under federal law?" />
-    <button onclick="ask()">Ask</button>
-  </div>
-  <pre id="askOut">Answer will appear here.</pre>
 
   <script>
-    const $ = id => document.getElementById(id);
-    const base = () => $('apiBase').value.trim().replace(/\/+$/,'');
-    async function ping(){
-      try{ const r = await fetch(`${base()}/`); $('pingOut').textContent = JSON.stringify(await r.json(), null, 2); }
-      catch(e){ $('pingOut').textContent = `Error: ${e}`; }
-    }
-    async function search(){
-      try{
-        const r = await fetch(`${base()}/search`, { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ q: $('q').value, top_k: 3 }) });
-        $('searchOut').textContent = JSON.stringify(await r.json(), null, 2);
-      }catch(e){ $('searchOut').textContent = `Error: ${e}`; }
-    }
-    async function ask(){
-      try{
-        const r = await fetch(`${base()}/query`, { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ question: $('question').value, top_k: 3 }) });
-        $('askOut').textContent = JSON.stringify(await r.json(), null, 2);
-      }catch(e){ $('askOut').textContent = `Error: ${e}`; }
-    }
-  </script>
+    const API = location.origin; // same host
+    const log = document.getElementById('log');
+    const qEl = document.getElementById('q');
+    const send = document.getElementById('send');
 
-  <footer>
-    <b>Disclaimer:</b> Laiyer provides general legal information, not legal advice. Consult a licensed attorney for advice.
-  </footer>
+    function add(role, text){
+      const div = document.createElement('div');
+      div.className = 'msg ' + (role === 'you' ? 'you' : 'bot');
+      div.textContent = (role === 'you' ? 'You: ' : 'Laiyer: ') + text;
+      log.appendChild(div);
+      log.scrollTop = log.scrollHeight;
+    }
+
+    async function ask(){
+      const q = qEl.value.trim();
+      if(!q) return;
+      add('you', q);
+      qEl.value = '';
+      try{
+        const res = await fetch(API + '/ask', {
+          method: 'POST',
+          headers: {'Content-Type':'application/json'},
+          body: JSON.stringify({ q, top_k: 5 })
+        });
+        const data = await res.json();
+        if(!res.ok) throw new Error(data.detail || res.statusText);
+        add('bot', data.answer);
+        if(Array.isArray(data.matches) && data.matches.length){
+          const meta = document.createElement('div');
+          meta.className = 'meta';
+          meta.innerHTML = 'Sources: ' + data.matches.map(m => `<a href="${m.url}" target="_blank">${m.title}</a>`).join(' · ');
+          log.appendChild(meta);
+        }
+      }catch(e){
+        add('bot', 'Error: ' + e.message);
+      }
+    }
+
+    send.onclick = ask;
+    qEl.addEventListener('keydown', (e)=>{ if(e.key==='Enter') ask(); });
+  </script>
 </body>
 </html>

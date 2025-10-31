@@ -1,31 +1,28 @@
 # app/main.py
+import os
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from app.routes_ask import router as ask_router   # add this near the top with other imports
-app.include_router(ask_router)                    # add this after your other include_router lines
+from fastapi.staticfiles import StaticFiles
+from app.routes.ask import router as ask_router
+from app.routes.search import router as search_router  # your existing search
+from app.routes.ingest import router as ingest_router  # already blocks when ENABLE_INGEST=false
 
-from app.routes_ingest import router as ingest_router           # if you already have it
-from app.routes_debug import router as debug_router             # if you already have it
-from app.routes_search import router as search_router           # if you already have it
-from app.routes_ask import router as ask_router                 
+app = FastAPI(title="Laiyer API")
 
-app = FastAPI(title="Laiyer", version="0.1.0")
-
-# CORS (tweak as needed)
+# CORS: allow your site origin(s)
+origins = os.getenv("ALLOWED_ORIGINS", "*").split(",")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=False,
+    allow_origins=origins if origins != ["*"] else ["*"],
+    allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-@app.get("/")
-def root():
-    return {"ok": True}
-
-# Routers
-app.include_router(debug_router)
-app.include_router(ingest_router)
-app.include_router(search_router)
+# API routes
 app.include_router(ask_router)
+app.include_router(search_router)
+app.include_router(ingest_router)
+
+# Static site
+app.mount("/", StaticFiles(directory="static", html=True), name="static")
